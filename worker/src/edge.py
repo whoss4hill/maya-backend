@@ -200,7 +200,8 @@ class App:
 
     async def _gemini(self, prompt, history=None):
         """Free-tier quotas are per model and small (primary showed limit 20/day): on 429/404 try the next model.
-        503/500 are retried once after a short wait. Still free tier only: no billing, no search."""
+        Time is split so the Workers AI backup always keeps BACKUP_RESERVE_S seconds of the job
+        budget, and a failed call records its exception type in last_gemini_status. Free tier only."""
         models = [self.model] + [m for m in self.FALLBACK_MODELS if m != self.model]
         fell_from = None
         try:
@@ -219,28 +220,30 @@ class App:
             pass
         r = None
         for model in models:
-            for attempt in range(2):
-                to = self._clamped_timeout(9)
-                if to is None:
-                    print("gemini skipped: job budget spent")
-                    return None
-                try:
-                    r = await self.http.post(
-                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                        headers={"Content-Type": "application/json", "x-goog-api-key": self.gem_key}, json=self._gem(prompt, history), timeout=to)
-                except Exception as ex:
-                    print("gemini", model, "call failed", type(ex).__name__)
-                    self.last_gemini_status = "timeout"
-                    r = None
+            # Budget split: the primary model gets one real attempt; later models only get
+            # what is left after reserving time for the Workers AI backup. The backup is the
+            # one path that still answers when the models are slow, so the model chain must
+            # never eat the whole job budget (that is what produced "(error timeout)").
+            left = self._left()
+            if left is None:
+                to = 14.0 if model == self.model else 8.0
+            else:
+                if left <= self.BACKUP_RESERVE_S + 2.0:
+                    print("gemini skipped: budget reserved for backup")
                     break
-                self.last_gemini_status = r.status_code
-                print("gemini", model, "status", r.status_code, "chars", len(r.text))
-                if r.status_code in (500, 503) and attempt == 0:
-                    await asyncio.sleep(2)
-                    continue
-                break
-            if r is None:
+                cap = 14.0 if model == self.model else 8.0
+                to = max(2.0, min(cap, left - self.BACKUP_RESERVE_S))
+            try:
+                r = await self.http.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    headers={"Content-Type": "application/json", "x-goog-api-key": self.gem_key}, json=self._gem(prompt, history), timeout=to)
+            except Exception as ex:
+                print("gemini", model, "call failed", type(ex).__name__)
+                self.last_gemini_status = "timeout:" + type(ex).__name__
+                r = None
                 continue
+            self.last_gemini_status = r.status_code
+            print("gemini", model, "status", r.status_code, "chars", len(r.text))
             if r.status_code == 200:
                 try:
                     parts = r.json()["candidates"][0]["content"]["parts"]
@@ -250,8 +253,9 @@ class App:
                 if fell_from:
                     text += "\n\n(" + fell_from + " was unavailable, so Maya's default model answered.)"
                 return text
-            if r.status_code not in (429, 404, 500, 503):
-                break
+            if r.status_code in (429, 404, 500, 503):
+                continue
+            break
         return await self._backup_text(prompt, fell_from=fell_from)
 
     async def _backup_text(self, prompt, chosen=False, model=None, fell_from=None):
@@ -259,7 +263,11 @@ class App:
         ai = getattr(self, "ai", None)
         if ai is None or not hasattr(ai, "text"):
             return None
-        out = await (ai.text(str(prompt)[:6000], model=model) if model else ai.text(str(prompt)[:6000]))
+        try:
+            out = await (ai.text(str(prompt)[:6000], model=model) if model else ai.text(str(prompt)[:6000]))
+        except Exception as ex:
+            print("backup model call failed", type(ex).__name__)
+            return None
         if not out:
             return None
         self.used_backup = True
@@ -568,6 +576,7 @@ class App:
             await self._tg_guarded(status, text, chat_id)
         return 200, {}
 
+    BACKUP_RESERVE_S = 6.0  # seconds of the job budget kept for the Workers AI backup
     BUDGET_S = 24  # Workers keep background work alive ~30 s after the response
     PROCESS_BUDGET_S = 21  # stages stop here; the last ~3 s are reserved for delivering the answer
 
